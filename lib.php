@@ -1231,9 +1231,17 @@ function local_learningjourney_build_reminder_diagnostics(
  * Render reminder diagnostics HTML for the log view.
  *
  * @param array $diagnostics
+ * @param moodle_url|null $pageurl Base URL for recipients paging (must include logid).
+ * @param int $page Zero-based page number.
+ * @param int $perpage Recipients per page.
  * @return string
  */
-function local_learningjourney_render_reminder_log(array $diagnostics): string {
+function local_learningjourney_render_reminder_log(
+    array $diagnostics,
+    ?moodle_url $pageurl = null,
+    int $page = 0,
+    int $perpage = 10
+): string {
     $rows = [
         [get_string('subject', 'local_learningjourney'), s($diagnostics['subject'] ?: '-')],
         [get_string('targettype', 'local_learningjourney'), s($diagnostics['targetlabel'])],
@@ -1284,12 +1292,92 @@ function local_learningjourney_render_reminder_log(array $diagnostics): string {
         );
     }
 
-    $html .= local_learningjourney_render_recipients_preview(
+    $html .= local_learningjourney_render_recipients_paginated(
         $diagnostics['recipients'],
-        $diagnostics['targettype']
+        $diagnostics['targettype'],
+        $pageurl,
+        $page,
+        $perpage
     );
 
     return html_writer::div($html, 'local-learningjourney-log border rounded p-3 mb-4');
+}
+
+/**
+ * Render expected recipients with paging (used by reminder log).
+ *
+ * @param \stdClass[] $recipients
+ * @param string $targettype
+ * @param moodle_url|null $pageurl
+ * @param int $page Zero-based page number.
+ * @param int $perpage
+ * @return string
+ */
+function local_learningjourney_render_recipients_paginated(
+    array $recipients,
+    string $targettype = 'student',
+    ?moodle_url $pageurl = null,
+    int $page = 0,
+    int $perpage = 10
+): string {
+    $total = count($recipients);
+    $heading = html_writer::tag('h4', get_string('previewrecipientsheading', 'local_learningjourney'));
+
+    if ($total === 0) {
+        $messagekey = ($targettype === 'manager_external')
+            ? 'preview_norecipients_external'
+            : 'preview_norecipients';
+
+        return $heading . html_writer::div(
+            get_string($messagekey, 'local_learningjourney'),
+            'alert alert-warning mb-0'
+        );
+    }
+
+    if ($perpage < 1) {
+        $perpage = 10;
+    }
+    $totalpages = (int)ceil($total / $perpage);
+    if ($page < 0) {
+        $page = 0;
+    }
+    if ($page >= $totalpages) {
+        $page = max(0, $totalpages - 1);
+    }
+
+    $slice = array_slice(array_values($recipients), $page * $perpage, $perpage);
+    $from = ($page * $perpage) + 1;
+    $to = min($total, ($page + 1) * $perpage);
+
+    $summary = html_writer::div(
+        get_string('log_recipients_range', 'local_learningjourney', (object)[
+            'from' => $from,
+            'to' => $to,
+            'total' => $total,
+        ]),
+        'mb-2 text-muted'
+    );
+
+    $items = [];
+    foreach ($slice as $user) {
+        $label = fullname($user);
+        if (!empty($user->email)) {
+            $label .= ' (' . s($user->email) . ')';
+        }
+        $items[] = html_writer::tag('li', $label);
+    }
+
+    $html = $heading . $summary . html_writer::tag('ul', implode('', $items), ['class' => 'mb-2']);
+
+    if ($pageurl && $total > $perpage) {
+        global $OUTPUT;
+        $html .= html_writer::div(
+            $OUTPUT->paging_bar($total, $page, $perpage, $pageurl, 'logpage'),
+            'mt-2'
+        );
+    }
+
+    return $html;
 }
 
 function local_learningjourney_extend_settings_navigation(settings_navigation $settingsnav, context $context) {

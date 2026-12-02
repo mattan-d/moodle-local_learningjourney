@@ -43,6 +43,7 @@ $string['log_managerrecipients'] = 'Managers who would get a summary';
 $string['log_managerlearnerrows'] = 'Learner rows in manager summaries';
 $string['log_externalmanagers'] = 'External managers';
 $string['log_expectedrecipients'] = 'Expected recipients now';
+$string['log_recipients_range'] = 'Showing {$a->from}-{$a->to} of {$a->total}';
 $string['log_note_nousers'] = 'No users are enrolled in this course.';
 $string['log_note_missingactivity'] = 'A specific activity is selected but it was not found in the course.';
 $string['log_note_disabled'] = 'The reminder is disabled.';

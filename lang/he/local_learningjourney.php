@@ -43,6 +43,7 @@ $string['log_managerrecipients'] = 'מנהלים שיקבלו סיכום';
 $string['log_managerlearnerrows'] = 'שורות לומדים בסיכומי מנהלים';
 $string['log_externalmanagers'] = 'מנהלים חיצוניים';
 $string['log_expectedrecipients'] = 'נמענים צפויים כעת';
+$string['log_recipients_range'] = 'מציג {$a->from}-{$a->to} מתוך {$a->total}';
 $string['log_note_nousers'] = 'אין משתמשים רשומים בקורס.';
 $string['log_note_missingactivity'] = 'נבחרה פעילות ספציפית אך היא לא נמצאה בקורס.';
 $string['log_note_disabled'] = 'התזכורת כבויה (לא פעילה).';

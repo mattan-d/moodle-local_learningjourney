@@ -379,6 +379,7 @@ $reminderid = optional_param('reminderid', 0, PARAM_INT);
 $previewexistingid = optional_param('previewid', 0, PARAM_INT);
 $deleteid = optional_param('deleteid', 0, PARAM_INT);
 $logid = optional_param('logid', 0, PARAM_INT);
+$logpage = optional_param('logpage', 0, PARAM_INT);
 $sendnowid = optional_param('sendnowid', 0, PARAM_INT);
 
 // Handle delete action (with sesskey protection).
@@ -980,7 +981,11 @@ if ($logid && !$previewpopup) {
     $logreminder = $DB->get_record('local_learningjourney', ['id' => $logid, 'courseid' => $course->id], '*', IGNORE_MISSING);
     if ($logreminder) {
         $diagnostics = local_learningjourney_build_reminder_diagnostics($course, $context, $logreminder);
-        echo local_learningjourney_render_reminder_log($diagnostics);
+        $logurl = new moodle_url('/local/learningjourney/course.php', [
+            'id' => $course->id,
+            'logid' => $logid,
+        ]);
+        echo local_learningjourney_render_reminder_log($diagnostics, $logurl, max(0, $logpage), 10);
     }
 }
 
