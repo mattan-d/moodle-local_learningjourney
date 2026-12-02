@@ -22,8 +22,10 @@ $string['enabled'] = 'תזכורת פעילה';
 $string['preview'] = 'תצוגה מקדימה למייל';
 $string['log'] = 'לוג';
 $string['sendnow'] = 'שליחה מיידית';
-$string['sendnowconfirm'] = 'לשלוח את התזכורת עכשיו?';
+$string['sendnowconfirm'] = 'לשלוח באצ׳ של עד 50 מיילים עכשיו?';
 $string['sendnow_done'] = 'השליחה הושלמה. נשלחו {$a} מיילים.';
+$string['sendnow_done_complete'] = 'השליחה הושלמה. סה״כ נשלחו {$a} מיילים.';
+$string['sendnow_done_batch'] = 'נשלחו {$a->batch} מיילים בבאצ׳ זה (סה״כ {$a->total}). יש עוד נמענים — לחצו שוב על שליחה מיידית או המתינו ל-cron.';
 $string['edit'] = 'עריכה';
 $string['delete'] = 'מחיקה';
 
@@ -64,6 +66,7 @@ $string['reminderlist'] = 'תזכורות קיימות בקורס';
 $string['status'] = 'סטטוס';
 $string['status_sent'] = 'נשלחה ({$a})';
 $string['status_notsent'] = 'טרם נשלחה';
+$string['status_sending'] = 'בתהליך שליחה ({$a->sent} נשלחו, עדכון אחרון: {$a->time})';
 $string['actions'] = 'פעולות';
 $string['sentcount'] = 'כמות נמענים';
 

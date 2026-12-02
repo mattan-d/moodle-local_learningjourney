@@ -15,6 +15,9 @@ use core_completion\progress;
 
 class send_reminders extends \core\task\scheduled_task {
 
+    /** Max emails to send in one reminder processing call / cron tick. */
+    public const EMAIL_BATCH_SIZE = 50;
+
     public function get_name(): string {
         return get_string('task_sendreminders', 'local_learningjourney');
     }
@@ -27,39 +30,65 @@ class send_reminders extends \core\task\scheduled_task {
         $reminders = $DB->get_records_select(
             'local_learningjourney',
             'enabled = :enabled AND sent = :sent AND timetosend <= :now',
-            ['enabled' => 1, 'sent' => 0, 'now' => $now]
+            ['enabled' => 1, 'sent' => 0, 'now' => $now],
+            'timetosend ASC, id ASC'
         );
 
         if (empty($reminders)) {
             return;
         }
 
+        // Cap the whole cron run at one batch to avoid overload.
+        $remaining = self::EMAIL_BATCH_SIZE;
         foreach ($reminders as $reminder) {
-            $this->process_reminder($reminder);
+            if ($remaining <= 0) {
+                break;
+            }
+            $sent = $this->process_reminder($reminder, $remaining);
+            $remaining -= $sent;
         }
     }
 
     /**
-     * Send one reminder immediately (even if already marked as sent).
+     * Send one reminder batch immediately (restarts if already fully sent).
      *
      * @param \stdClass $reminder
-     * @return int Number of emails sent
+     * @return array{batch:int,total:int,complete:bool}
      */
-    public function send_now(\stdClass $reminder): int {
-        return $this->process_reminder($reminder);
+    public function send_now(\stdClass $reminder): array {
+        global $DB;
+
+        if (!empty($reminder->sent)) {
+            $this->reset_send_progress($reminder);
+        }
+
+        $batch = $this->process_reminder($reminder, self::EMAIL_BATCH_SIZE);
+        $fresh = $DB->get_record('local_learningjourney', ['id' => $reminder->id], '*', IGNORE_MISSING);
+
+        return [
+            'batch' => $batch,
+            'total' => (int)($fresh->sentcount ?? $batch),
+            'complete' => !empty($fresh->sent),
+        ];
     }
 
     /**
-     * Process a single reminder definition.
+     * Process a single reminder definition in batches.
      *
      * @param \stdClass $reminder
-     * @return int Number of emails sent
+     * @param int $maxbatch Max emails to send in this call.
+     * @return int Number of emails sent in this batch
      */
-    public function process_reminder(\stdClass $reminder): int {
+    public function process_reminder(\stdClass $reminder, int $maxbatch = self::EMAIL_BATCH_SIZE): int {
         global $DB;
 
+        if ($maxbatch < 1) {
+            return 0;
+        }
+
         if (!$course = $DB->get_record('course', ['id' => $reminder->courseid], '*', IGNORE_MISSING)) {
-            return $this->mark_reminder_sent($reminder, 0);
+            $this->mark_reminder_complete($reminder, (int)($reminder->sentcount ?? 0));
+            return 0;
         }
 
         $activitymode = \local_learningjourney_get_activity_mode($reminder);
@@ -71,7 +100,8 @@ class send_reminders extends \core\task\scheduled_task {
             if ($cmid > 0) {
                 $cm = get_coursemodule_from_id(null, $cmid, 0, false, IGNORE_MISSING);
                 if (!$cm) {
-                    return $this->mark_reminder_sent($reminder, 0);
+                    $this->mark_reminder_complete($reminder, (int)($reminder->sentcount ?? 0));
+                    return 0;
                 }
             }
         }
@@ -80,7 +110,8 @@ class send_reminders extends \core\task\scheduled_task {
         $users = get_enrolled_users($context, '', 0, 'u.*');
 
         if (empty($users)) {
-            return $this->mark_reminder_sent($reminder, 0);
+            $this->mark_reminder_complete($reminder, (int)($reminder->sentcount ?? 0));
+            return 0;
         }
 
         $completion = new completion_info($course);
@@ -93,149 +124,375 @@ class send_reminders extends \core\task\scheduled_task {
         }
 
         $directreportsbyusername = \local_learningjourney_build_direct_reports_by_manager_username($users);
+        $jobs = $this->build_send_jobs($reminder, $course, $context, $users, $completion, $cm);
+        $alreadysent = $this->get_sent_keys($reminder);
 
+        $pending = [];
+        foreach ($jobs as $job) {
+            $key = $this->job_key($job);
+            if (isset($alreadysent[$key])) {
+                continue;
+            }
+            $pending[] = $job;
+        }
+
+        if (empty($jobs) || empty($pending)) {
+            $this->mark_reminder_complete($reminder, (int)($reminder->sentcount ?? 0));
+            return 0;
+        }
+
+        $batch = array_slice($pending, 0, $maxbatch);
+        $sentbatch = 0;
+        $newkeys = $alreadysent;
+
+        foreach ($batch as $job) {
+            $key = $this->job_key($job);
+            $sentok = false;
+
+            if ($job->type === 'student') {
+                $this->send_student_email(
+                    $job->user,
+                    $reminder,
+                    $course,
+                    $cm,
+                    $activityurl,
+                    $courseurl,
+                    $context,
+                    $activitymode,
+                    $directreportsbyusername,
+                    $completion
+                );
+                $sentok = true;
+            } else if ($job->type === 'external') {
+                $this->send_external_manager_email(
+                    $job->user,
+                    $reminder,
+                    $course,
+                    $cm,
+                    $activityurl,
+                    $courseurl,
+                    $context,
+                    $activitymode,
+                    $directreportsbyusername
+                );
+                $sentok = true;
+            } else if ($job->type === 'manager') {
+                $managersent = $this->send_manager_summaries(
+                    [$job->userid => $job->rows],
+                    $reminder,
+                    $course,
+                    $cm,
+                    $activityurl,
+                    $courseurl,
+                    $context,
+                    $activitymode,
+                    $directreportsbyusername
+                );
+                $sentok = ($managersent > 0);
+                if ($sentok) {
+                    $sentbatch += $managersent;
+                    $newkeys[$key] = true;
+                }
+                continue;
+            }
+
+            if ($sentok) {
+                $sentbatch++;
+                $newkeys[$key] = true;
+            }
+        }
+
+        $totalsent = (int)($reminder->sentcount ?? 0) + $sentbatch;
+        $newoffset = count($newkeys);
+        // Complete when no pending jobs remain after this batch.
+        $complete = (count($pending) <= count($batch));
+
+        $this->save_send_progress($reminder, $newoffset, $totalsent, $complete, array_keys($newkeys));
+
+        return $sentbatch;
+    }
+
+    /**
+     * Stable key for a queued email job.
+     *
+     * @param \stdClass $job
+     * @return string
+     */
+    protected function job_key(\stdClass $job): string {
+        return $job->type . ':' . (int)$job->userid;
+    }
+
+    /**
+     * Decode already-sent recipient keys for a reminder.
+     *
+     * @param \stdClass $reminder
+     * @return array<string,bool>
+     */
+    protected function get_sent_keys(\stdClass $reminder): array {
+        if (empty($reminder->sentkeys)) {
+            return [];
+        }
+        $decoded = json_decode((string)$reminder->sentkeys, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+        $keys = [];
+        foreach ($decoded as $key) {
+            $keys[(string)$key] = true;
+        }
+        return $keys;
+    }
+
+    /**
+     * Build a stable ordered queue of emails to send for this reminder.
+     *
+     * @param \stdClass $reminder
+     * @param \stdClass $course
+     * @param \context_course $context
+     * @param array $users
+     * @param completion_info $completion
+     * @param \stdClass|null $cm
+     * @return \stdClass[]
+     */
+    protected function build_send_jobs(
+        \stdClass $reminder,
+        \stdClass $course,
+        \context_course $context,
+        array $users,
+        completion_info $completion,
+        $cm
+    ): array {
         $targettype = $reminder->targettype ?? 'student';
         $sendtomanagers = in_array($targettype, ['manager', 'manager_combined', 'student_manager'], true);
         $sendtoexternalmanagers = in_array($targettype, ['manager_external', 'manager_combined'], true);
         $sendtostudents = in_array($targettype, ['student', 'student_manager'], true);
+        $completionfilter = $reminder->completionfilter ?? 'all';
 
-        $managerrows = [];
+        $jobs = [];
+        $enrolledmanagerids = local_learningjourney_get_enrolled_manager_userids($users);
+
+        if ($sendtostudents) {
+            $studentusers = $users;
+            ksort($studentusers);
+            foreach ($studentusers as $user) {
+                $matches = \local_learningjourney_user_matches_filter_for_send(
+                    $completion,
+                    $course,
+                    $cm,
+                    (int)$user->id,
+                    $completionfilter
+                );
+                if ($matches !== true) {
+                    continue;
+                }
+                if (!\local_learningjourney_user_is_regular_student($users, (int)$user->id, $enrolledmanagerids)) {
+                    continue;
+                }
+                $jobs[] = (object)[
+                    'type' => 'student',
+                    'userid' => (int)$user->id,
+                    'user' => $user,
+                ];
+            }
+        }
+
+        if ($sendtoexternalmanagers) {
+            $externalmanagers = \local_learningjourney_get_external_managers($course, $context, $users);
+            ksort($externalmanagers);
+            foreach ($externalmanagers as $manager) {
+                $jobs[] = (object)[
+                    'type' => 'external',
+                    'userid' => (int)$manager->id,
+                    'user' => $manager,
+                ];
+            }
+        }
+
         if ($sendtomanagers) {
             $managerrows = \local_learningjourney_collect_manager_rows(
                 $course,
                 $users,
                 $completion,
                 $cm,
-                $reminder->completionfilter ?? 'all'
+                $completionfilter
             );
-        }
-
-        $sentcount = 0;
-        $enrolledmanagerids = local_learningjourney_get_enrolled_manager_userids($users);
-
-        foreach ($users as $user) {
-            $matches = \local_learningjourney_user_matches_filter_for_send(
-                $completion,
-                $course,
-                $cm,
-                (int)$user->id,
-                $reminder->completionfilter ?? 'all'
-            );
-            if ($matches !== true) {
-                continue;
-            }
-
-            if ($sendtostudents) {
-                if (!\local_learningjourney_user_is_regular_student($users, (int)$user->id, $enrolledmanagerids)) {
-                    continue;
-                }
-
-                // Send to student.
-                $rawsubject = $reminder->subject ?: $this->get_default_subject($course, $cm, $activitymode);
-                $subject = $this->replace_placeholders($rawsubject, $user, $course, $cm, $activityurl, $courseurl, $activitymode, $context, $directreportsbyusername, $targettype);
-
-                $messagehtml = $this->render_message(
-                    $reminder->message,
-                    $user,
-                    $course,
-                    $cm,
-                    $activityurl,
-                    $courseurl,
-                    $context,
-                    (int)$reminder->id,
-                    $activitymode,
-                    $directreportsbyusername,
-                    $targettype
-                );
-
-                if ($activitymode === 'all') {
-                    $messagehtml .= $this->build_activity_status_table($course, $completion, $user->id);
-                }
-
-                $messagehtml = $this->wrap_email_html($subject, $messagehtml);
-                $messagetext = html_to_text($messagehtml);
-
-                email_to_user(
-                    $user,
-                    get_admin(),
-                    $subject,
-                    $messagetext,
-                    $messagehtml
-                );
-                $sentcount++;
+            ksort($managerrows);
+            foreach ($managerrows as $managerid => $rows) {
+                $jobs[] = (object)[
+                    'type' => 'manager',
+                    'userid' => (int)$managerid,
+                    'rows' => $rows,
+                ];
             }
         }
 
-        // Send personal message to external managers (not enrolled in the course).
-        if ($sendtoexternalmanagers) {
-            $externalmanagers = \local_learningjourney_get_external_managers($course, $context, $users);
-            foreach ($externalmanagers as $manager) {
-                $rawsubject = $reminder->subject ?: $this->get_default_subject($course, $cm, $activitymode);
-                $subject = $this->replace_placeholders($rawsubject, $manager, $course, $cm, $activityurl, $courseurl, $activitymode, $context, $directreportsbyusername, 'manager_external');
-
-                $messagehtml = $this->render_message(
-                    $reminder->message,
-                    $manager,
-                    $course,
-                    $cm,
-                    $activityurl,
-                    $courseurl,
-                    $context,
-                    (int)$reminder->id,
-                    $activitymode,
-                    $directreportsbyusername,
-                    'manager_external'
-                );
-
-                $messagehtml = $this->wrap_email_html($subject, $messagehtml);
-                $messagetext = html_to_text($messagehtml);
-
-                email_to_user(
-                    $manager,
-                    get_admin(),
-                    $subject,
-                    $messagetext,
-                    $messagehtml
-                );
-                $sentcount++;
-            }
-        }
-
-        // Send summary emails to each manager.
-        if ($sendtomanagers && !empty($managerrows)) {
-            $sentcount += $this->send_manager_summaries(
-                $managerrows,
-                $reminder,
-                $course,
-                $cm,
-                $activityurl,
-                $courseurl,
-                $context,
-                $activitymode,
-                $directreportsbyusername
-            );
-        }
-
-        return $this->mark_reminder_sent($reminder, $sentcount);
+        return $jobs;
     }
 
     /**
-     * Mark reminder as sent and persist recipient count.
+     * Send a personal reminder email to a student.
+     */
+    protected function send_student_email(
+        \stdClass $user,
+        \stdClass $reminder,
+        \stdClass $course,
+        $cm,
+        moodle_url $activityurl,
+        moodle_url $courseurl,
+        \context_course $context,
+        string $activitymode,
+        array $directreportsbyusername,
+        completion_info $completion
+    ): void {
+        $targettype = $reminder->targettype ?? 'student';
+        $rawsubject = $reminder->subject ?: $this->get_default_subject($course, $cm, $activitymode);
+        $subject = $this->replace_placeholders(
+            $rawsubject,
+            $user,
+            $course,
+            $cm,
+            $activityurl,
+            $courseurl,
+            $activitymode,
+            $context,
+            $directreportsbyusername,
+            $targettype
+        );
+
+        $messagehtml = $this->render_message(
+            $reminder->message,
+            $user,
+            $course,
+            $cm,
+            $activityurl,
+            $courseurl,
+            $context,
+            (int)$reminder->id,
+            $activitymode,
+            $directreportsbyusername,
+            $targettype
+        );
+
+        if ($activitymode === 'all') {
+            $messagehtml .= $this->build_activity_status_table($course, $completion, $user->id);
+        }
+
+        $messagehtml = $this->wrap_email_html($subject, $messagehtml);
+        $messagetext = html_to_text($messagehtml);
+
+        email_to_user($user, get_admin(), $subject, $messagetext, $messagehtml);
+    }
+
+    /**
+     * Send a personal reminder email to an external manager.
+     */
+    protected function send_external_manager_email(
+        \stdClass $manager,
+        \stdClass $reminder,
+        \stdClass $course,
+        $cm,
+        moodle_url $activityurl,
+        moodle_url $courseurl,
+        \context_course $context,
+        string $activitymode,
+        array $directreportsbyusername
+    ): void {
+        $rawsubject = $reminder->subject ?: $this->get_default_subject($course, $cm, $activitymode);
+        $subject = $this->replace_placeholders(
+            $rawsubject,
+            $manager,
+            $course,
+            $cm,
+            $activityurl,
+            $courseurl,
+            $activitymode,
+            $context,
+            $directreportsbyusername,
+            'manager_external'
+        );
+
+        $messagehtml = $this->render_message(
+            $reminder->message,
+            $manager,
+            $course,
+            $cm,
+            $activityurl,
+            $courseurl,
+            $context,
+            (int)$reminder->id,
+            $activitymode,
+            $directreportsbyusername,
+            'manager_external'
+        );
+
+        $messagehtml = $this->wrap_email_html($subject, $messagehtml);
+        $messagetext = html_to_text($messagehtml);
+
+        email_to_user($manager, get_admin(), $subject, $messagetext, $messagehtml);
+    }
+
+    /**
+     * Reset send progress so a completed reminder can be sent again.
+     *
+     * @param \stdClass $reminder
+     * @return void
+     */
+    protected function reset_send_progress(\stdClass $reminder): void {
+        global $DB;
+
+        $reminder->sent = 0;
+        $reminder->senttime = null;
+        $reminder->sentcount = 0;
+        $reminder->sendoffset = 0;
+        $reminder->sentkeys = null;
+        $reminder->timemodified = time();
+        $DB->update_record('local_learningjourney', $reminder);
+    }
+
+    /**
+     * Persist partial/complete send progress.
+     *
+     * @param \stdClass $reminder
+     * @param int $sendoffset
+     * @param int $sentcount
+     * @param bool $complete
+     * @param string[] $sentkeys
+     * @return void
+     */
+    protected function save_send_progress(
+        \stdClass $reminder,
+        int $sendoffset,
+        int $sentcount,
+        bool $complete,
+        array $sentkeys = []
+    ): void {
+        global $DB;
+
+        $reminder->sendoffset = $sendoffset;
+        $reminder->sentcount = $sentcount;
+        $reminder->sentkeys = !empty($sentkeys) ? json_encode(array_values($sentkeys)) : null;
+        $reminder->sent = $complete ? 1 : 0;
+        $reminder->senttime = time();
+        $reminder->timemodified = time();
+        $DB->update_record('local_learningjourney', $reminder);
+    }
+
+    /**
+     * Mark reminder as fully complete.
      *
      * @param \stdClass $reminder
      * @param int $sentcount
-     * @return int
+     * @return void
      */
-    protected function mark_reminder_sent(\stdClass $reminder, int $sentcount): int {
-        global $DB;
-
-        $reminder->sent = 1;
-        $reminder->senttime = time();
-        $reminder->sentcount = $sentcount;
-        $reminder->timemodified = time();
-        $DB->update_record('local_learningjourney', $reminder);
-
-        return $sentcount;
+    protected function mark_reminder_complete(\stdClass $reminder, int $sentcount): void {
+        $keys = array_keys($this->get_sent_keys($reminder));
+        $this->save_send_progress(
+            $reminder,
+            (int)($reminder->sendoffset ?? count($keys)),
+            $sentcount,
+            true,
+            $keys
+        );
     }
 
     /**

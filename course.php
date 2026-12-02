@@ -397,19 +397,29 @@ if ($deleteid && confirm_sesskey()) {
     }
 }
 
-// Handle immediate send action.
+// Handle immediate send action (one batch of up to 50 emails).
 if ($sendnowid && confirm_sesskey()) {
     $tosend = $DB->get_record('local_learningjourney', ['id' => $sendnowid, 'courseid' => $course->id], '*', IGNORE_MISSING);
     if ($tosend) {
         $task = new \local_learningjourney\task\send_reminders();
-        $sentcount = $task->send_now($tosend);
+        $result = $task->send_now($tosend);
+        if (!empty($result['complete'])) {
+            $message = get_string('sendnow_done_complete', 'local_learningjourney', $result['total']);
+            $notify = $result['total'] > 0
+                ? \core\output\notification::NOTIFY_SUCCESS
+                : \core\output\notification::NOTIFY_WARNING;
+        } else {
+            $message = get_string('sendnow_done_batch', 'local_learningjourney', (object)[
+                'batch' => $result['batch'],
+                'total' => $result['total'],
+            ]);
+            $notify = \core\output\notification::NOTIFY_SUCCESS;
+        }
         redirect(
             new moodle_url('/local/learningjourney/course.php', ['id' => $course->id, 'logid' => $sendnowid]),
-            get_string('sendnow_done', 'local_learningjourney', $sentcount),
+            $message,
             null,
-            $sentcount > 0
-                ? \core\output\notification::NOTIFY_SUCCESS
-                : \core\output\notification::NOTIFY_WARNING
+            $notify
         );
     }
 }
@@ -450,6 +460,12 @@ if ($mform->is_cancelled()) {
         $record->message = $data->message ?? null;
         $record->enabled = empty($data->enabled) ? 0 : 1;
         $record->targettype = $data->targettype ?? 'student';
+        // Editing resets send progress so a changed reminder starts a fresh run.
+        $record->sent = 0;
+        $record->senttime = null;
+        $record->sentcount = 0;
+        $record->sendoffset = 0;
+        $record->sentkeys = null;
         $record->timemodified = time();
 
         $DB->update_record('local_learningjourney', $record);
@@ -483,6 +499,9 @@ if ($mform->is_cancelled()) {
         $record->targettype = $data->targettype ?? 'student';
         $record->sent = 0;
         $record->senttime = null;
+        $record->sentcount = 0;
+        $record->sendoffset = 0;
+        $record->sentkeys = null;
         $record->timecreated = time();
         $record->timemodified = time();
 
@@ -1011,6 +1030,11 @@ if (!empty($reminders)) {
 
         if (!empty($reminder->sent)) {
             $status = get_string('status_sent', 'local_learningjourney', userdate($reminder->senttime));
+        } else if (!empty($reminder->sendoffset) || !empty($reminder->sentcount)) {
+            $status = get_string('status_sending', 'local_learningjourney', (object)[
+                'sent' => (int)($reminder->sentcount ?? 0),
+                'time' => !empty($reminder->senttime) ? userdate($reminder->senttime) : '-',
+            ]);
         } else {
             $status = get_string('status_notsent', 'local_learningjourney');
         }

@@ -22,8 +22,10 @@ $string['enabled'] = 'Enabled';
 $string['preview'] = 'Preview email';
 $string['log'] = 'Log';
 $string['sendnow'] = 'Send now';
-$string['sendnowconfirm'] = 'Send this reminder now?';
+$string['sendnowconfirm'] = 'Send a batch of up to 50 emails now?';
 $string['sendnow_done'] = 'Send completed. {$a} emails were sent.';
+$string['sendnow_done_complete'] = 'Send completed. {$a} emails were sent in total.';
+$string['sendnow_done_batch'] = 'Sent {$a->batch} emails in this batch (total {$a->total}). More recipients remain — click Send now again or wait for cron.';
 $string['edit'] = 'Edit';
 $string['delete'] = 'Delete';
 
@@ -64,6 +66,7 @@ $string['reminderlist'] = 'Existing reminders';
 $string['status'] = 'Status';
 $string['status_sent'] = 'Sent ({$a})';
 $string['status_notsent'] = 'Not sent yet';
+$string['status_sending'] = 'Sending in progress ({$a->sent} sent, last update: {$a->time})';
 $string['actions'] = 'Actions';
 $string['sentcount'] = 'Emails sent';
 

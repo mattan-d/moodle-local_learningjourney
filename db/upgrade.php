@@ -98,6 +98,22 @@ function xmldb_local_learningjourney_upgrade(int $oldversion): bool {
         upgrade_plugin_savepoint(true, 2026031610, 'local', 'learningjourney');
     }
 
+    // Track partial send progress so reminders can be emailed in batches of 50.
+    if ($oldversion < 2026120202) {
+        $table = new xmldb_table('local_learningjourney');
+        $fieldsendoffset = new xmldb_field('sendoffset', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'sentcount');
+        $fieldsentkeys = new xmldb_field('sentkeys', XMLDB_TYPE_TEXT, null, null, null, null, null, 'sendoffset');
+
+        if (!$dbman->field_exists($table, $fieldsendoffset)) {
+            $dbman->add_field($table, $fieldsendoffset);
+        }
+        if (!$dbman->field_exists($table, $fieldsentkeys)) {
+            $dbman->add_field($table, $fieldsentkeys);
+        }
+
+        upgrade_plugin_savepoint(true, 2026120202, 'local', 'learningjourney');
+    }
+
     return true;
 }
 
