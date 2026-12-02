@@ -40,16 +40,26 @@ class send_reminders extends \core\task\scheduled_task {
     }
 
     /**
+     * Send one reminder immediately (even if already marked as sent).
+     *
+     * @param \stdClass $reminder
+     * @return int Number of emails sent
+     */
+    public function send_now(\stdClass $reminder): int {
+        return $this->process_reminder($reminder);
+    }
+
+    /**
      * Process a single reminder definition.
      *
      * @param \stdClass $reminder
-     * @return void
+     * @return int Number of emails sent
      */
-    protected function process_reminder(\stdClass $reminder): void {
+    public function process_reminder(\stdClass $reminder): int {
         global $DB;
 
         if (!$course = $DB->get_record('course', ['id' => $reminder->courseid], '*', IGNORE_MISSING)) {
-            return;
+            return $this->mark_reminder_sent($reminder, 0);
         }
 
         $activitymode = \local_learningjourney_get_activity_mode($reminder);
@@ -61,7 +71,7 @@ class send_reminders extends \core\task\scheduled_task {
             if ($cmid > 0) {
                 $cm = get_coursemodule_from_id(null, $cmid, 0, false, IGNORE_MISSING);
                 if (!$cm) {
-                    return;
+                    return $this->mark_reminder_sent($reminder, 0);
                 }
             }
         }
@@ -70,7 +80,7 @@ class send_reminders extends \core\task\scheduled_task {
         $users = get_enrolled_users($context, '', 0, 'u.*');
 
         if (empty($users)) {
-            return;
+            return $this->mark_reminder_sent($reminder, 0);
         }
 
         $completion = new completion_info($course);
@@ -206,12 +216,26 @@ class send_reminders extends \core\task\scheduled_task {
             );
         }
 
-        // Mark reminder as sent (single-run reminder) and store sent count.
+        return $this->mark_reminder_sent($reminder, $sentcount);
+    }
+
+    /**
+     * Mark reminder as sent and persist recipient count.
+     *
+     * @param \stdClass $reminder
+     * @param int $sentcount
+     * @return int
+     */
+    protected function mark_reminder_sent(\stdClass $reminder, int $sentcount): int {
+        global $DB;
+
         $reminder->sent = 1;
         $reminder->senttime = time();
         $reminder->sentcount = $sentcount;
         $reminder->timemodified = time();
         $DB->update_record('local_learningjourney', $reminder);
+
+        return $sentcount;
     }
 
     /**

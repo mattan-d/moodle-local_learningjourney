@@ -507,7 +507,7 @@ function local_learningjourney_add_manager_row(
  * @param \stdClass $course
  * @param array $users Enrolled users keyed by id.
  * @param completion_info $completion
- * @param \cm_info|null $cm
+ * @param \cm_info|\stdClass|null $cm
  * @param string $completionfilter
  * @return array managerid => array of row objects
  */
@@ -515,7 +515,7 @@ function local_learningjourney_collect_manager_rows(
     \stdClass $course,
     array $users,
     completion_info $completion,
-    ?\cm_info $cm,
+    $cm,
     string $completionfilter
 ): array {
     if (empty($users)) {
@@ -788,7 +788,7 @@ function local_learningjourney_user_matches_filter_for_send(
  * @param \context_course $context
  * @param string $targettype student, manager, manager_external, manager_combined, or student_manager
  * @param string $completionfilter
- * @param \cm_info|null $cm Specific activity when activity mode is "specific"; null otherwise.
+ * @param \cm_info|\stdClass|null $cm Specific activity when activity mode is "specific"; null otherwise.
  * @return \stdClass[] Recipient user records keyed by id in the returned array values.
  */
 function local_learningjourney_get_expected_recipients(
@@ -796,7 +796,7 @@ function local_learningjourney_get_expected_recipients(
     \context_course $context,
     string $targettype,
     string $completionfilter = 'all',
-    ?\cm_info $cm = null
+    $cm = null
 ): array {
     $users = get_enrolled_users($context, '', 0, 'u.*');
     if (empty($users)) {
@@ -1049,6 +1049,247 @@ function local_learningjourney_format_reminder_activity_label(\stdClass $reminde
     }
 
     return (string)($cmids[0] ?? '');
+}
+
+/**
+ * Resolve the course module used by a reminder when activity mode is specific.
+ *
+ * @param \stdClass $reminder
+ * @return \stdClass|null Course module record from get_coursemodule_from_id(), or null.
+ */
+function local_learningjourney_resolve_reminder_cm(\stdClass $reminder): ?\stdClass {
+    $activitymode = local_learningjourney_get_activity_mode($reminder);
+    if ($activitymode !== 'specific') {
+        return null;
+    }
+
+    $selectedcmids = local_learningjourney_parse_cmids($reminder);
+    $cmid = (int)($selectedcmids[0] ?? $reminder->cmid ?? 0);
+    if ($cmid <= 0) {
+        return null;
+    }
+
+    $cm = get_coursemodule_from_id(null, $cmid, 0, false, IGNORE_MISSING);
+    return $cm ?: null;
+}
+
+/**
+ * Build diagnostic data explaining who would receive a reminder and why.
+ *
+ * @param \stdClass $course
+ * @param \context_course $context
+ * @param \stdClass $reminder
+ * @return array
+ */
+function local_learningjourney_build_reminder_diagnostics(
+    \stdClass $course,
+    \context_course $context,
+    \stdClass $reminder
+): array {
+    $users = get_enrolled_users($context, '', 0, 'u.*');
+    $completion = new completion_info($course);
+    $activitymode = local_learningjourney_get_activity_mode($reminder);
+    $cm = local_learningjourney_resolve_reminder_cm($reminder);
+    $targettype = $reminder->targettype ?? 'student';
+    $completionfilter = $reminder->completionfilter ?? 'all';
+    $managerids = local_learningjourney_get_enrolled_manager_userids($users);
+
+    $cminfo = null;
+    if ($cm) {
+        try {
+            $modinfo = get_fast_modinfo($course);
+            if (isset($modinfo->cms[$cm->id])) {
+                $cminfo = $modinfo->cms[$cm->id];
+            }
+        } catch (\Throwable $e) {
+            $cminfo = null;
+        }
+    }
+    // Prefer cm_info for typed helpers; fall back to the raw course-module record.
+    $cmforfilter = $cminfo ?? $cm;
+
+    $students = 0;
+    $studentsmatching = 0;
+    $studentscomplete = 0;
+    $studentsincomplete = 0;
+    $studentsunknown = 0;
+
+    foreach ($users as $user) {
+        if (!local_learningjourney_user_is_regular_student($users, (int)$user->id, $managerids)) {
+            continue;
+        }
+        $students++;
+
+        $iscomplete = local_learningjourney_is_user_complete($completion, $course, $cmforfilter, (int)$user->id);
+        if ($iscomplete === true) {
+            $studentscomplete++;
+        } else if ($iscomplete === false) {
+            $studentsincomplete++;
+        } else {
+            $studentsunknown++;
+        }
+
+        $matches = local_learningjourney_user_matches_filter_for_send(
+            $completion,
+            $course,
+            $cmforfilter,
+            (int)$user->id,
+            $completionfilter
+        );
+        if ($matches === true) {
+            $studentsmatching++;
+        }
+    }
+
+    $managerrows = local_learningjourney_collect_manager_rows(
+        $course,
+        $users,
+        $completion,
+        $cminfo,
+        $completionfilter
+    );
+
+    $managerrecipientcount = count($managerrows);
+    $managerlearnerrows = 0;
+    foreach ($managerrows as $rows) {
+        $managerlearnerrows += count($rows);
+    }
+
+    $externalmanagers = [];
+    if (in_array($targettype, ['manager_external', 'manager_combined'], true)) {
+        $externalmanagers = local_learningjourney_get_external_managers($course, $context, $users);
+    }
+
+    $recipients = local_learningjourney_get_expected_recipients(
+        $course,
+        $context,
+        $targettype,
+        $completionfilter,
+        $cminfo
+    );
+
+    $notes = [];
+    if (empty($users)) {
+        $notes[] = get_string('log_note_nousers', 'local_learningjourney');
+    }
+    if ($activitymode === 'specific' && !$cminfo) {
+        $notes[] = get_string('log_note_missingactivity', 'local_learningjourney');
+    }
+    if (empty($reminder->enabled)) {
+        $notes[] = get_string('log_note_disabled', 'local_learningjourney');
+    }
+    if (!empty($reminder->sent) && (int)($reminder->sentcount ?? 0) === 0) {
+        $notes[] = get_string('log_note_sentzero', 'local_learningjourney');
+    }
+    if (empty($recipients)) {
+        $notes[] = get_string('log_note_norecipients', 'local_learningjourney');
+        if ($completionfilter === 'notcompleted' && $students > 0 && $studentsincomplete === 0) {
+            $notes[] = get_string('log_note_allcomplete', 'local_learningjourney');
+        }
+        if ($completionfilter === 'completed' && $students > 0 && $studentscomplete === 0) {
+            $notes[] = get_string('log_note_nonecomplete', 'local_learningjourney');
+        }
+    }
+
+    $modoptions = [];
+    foreach (get_fast_modinfo($course)->get_cms() as $modcm) {
+        $modoptions[$modcm->id] = $modcm->get_formatted_name();
+    }
+
+    return [
+        'reminderid' => (int)$reminder->id,
+        'subject' => (string)($reminder->subject ?? ''),
+        'targettype' => $targettype,
+        'targetlabel' => local_learningjourney_get_targettype_label($targettype),
+        'completionfilter' => $completionfilter,
+        'filterlabel' => get_string('filter_' . $completionfilter, 'local_learningjourney'),
+        'activitymode' => $activitymode,
+        'activitylabel' => local_learningjourney_format_reminder_activity_label($reminder, $modoptions),
+        'enabled' => !empty($reminder->enabled),
+        'sent' => !empty($reminder->sent),
+        'senttime' => (int)($reminder->senttime ?? 0),
+        'sentcount' => (int)($reminder->sentcount ?? 0),
+        'timetosend' => (int)($reminder->timetosend ?? 0),
+        'completionenabled' => $completion->is_enabled(),
+        'enrolled' => count($users),
+        'students' => $students,
+        'studentsmatching' => $studentsmatching,
+        'studentscomplete' => $studentscomplete,
+        'studentsincomplete' => $studentsincomplete,
+        'studentsunknown' => $studentsunknown,
+        'enrolledmanagers' => count($managerids),
+        'managerrecipients' => $managerrecipientcount,
+        'managerlearnerrows' => $managerlearnerrows,
+        'externalmanagers' => count($externalmanagers),
+        'expectedrecipients' => count($recipients),
+        'recipients' => $recipients,
+        'notes' => $notes,
+    ];
+}
+
+/**
+ * Render reminder diagnostics HTML for the log view.
+ *
+ * @param array $diagnostics
+ * @return string
+ */
+function local_learningjourney_render_reminder_log(array $diagnostics): string {
+    $rows = [
+        [get_string('subject', 'local_learningjourney'), s($diagnostics['subject'] ?: '-')],
+        [get_string('targettype', 'local_learningjourney'), s($diagnostics['targetlabel'])],
+        [get_string('completionfilter', 'local_learningjourney'), s($diagnostics['filterlabel'])],
+        [get_string('activity', 'local_learningjourney'), s($diagnostics['activitylabel'] ?: get_string('activity_none', 'local_learningjourney'))],
+        [get_string('timetosend', 'local_learningjourney'), userdate($diagnostics['timetosend'])],
+        [get_string('enabled', 'local_learningjourney'), $diagnostics['enabled'] ? get_string('yes') : get_string('no')],
+        [
+            get_string('status', 'local_learningjourney'),
+            $diagnostics['sent']
+                ? get_string('status_sent', 'local_learningjourney', userdate($diagnostics['senttime']))
+                : get_string('status_notsent', 'local_learningjourney'),
+        ],
+        [get_string('sentcount', 'local_learningjourney'), (string)$diagnostics['sentcount']],
+        [get_string('log_completionenabled', 'local_learningjourney'), $diagnostics['completionenabled'] ? get_string('yes') : get_string('no')],
+        [get_string('log_enrolled', 'local_learningjourney'), (string)$diagnostics['enrolled']],
+        [get_string('log_students', 'local_learningjourney'), (string)$diagnostics['students']],
+        [get_string('log_studentsmatching', 'local_learningjourney'), (string)$diagnostics['studentsmatching']],
+        [get_string('log_studentscomplete', 'local_learningjourney'), (string)$diagnostics['studentscomplete']],
+        [get_string('log_studentsincomplete', 'local_learningjourney'), (string)$diagnostics['studentsincomplete']],
+        [get_string('log_studentsunknown', 'local_learningjourney'), (string)$diagnostics['studentsunknown']],
+        [get_string('log_enrolledmanagers', 'local_learningjourney'), (string)$diagnostics['enrolledmanagers']],
+        [get_string('log_managerrecipients', 'local_learningjourney'), (string)$diagnostics['managerrecipients']],
+        [get_string('log_managerlearnerrows', 'local_learningjourney'), (string)$diagnostics['managerlearnerrows']],
+        [get_string('log_externalmanagers', 'local_learningjourney'), (string)$diagnostics['externalmanagers']],
+        [get_string('log_expectedrecipients', 'local_learningjourney'), (string)$diagnostics['expectedrecipients']],
+    ];
+
+    $table = new html_table();
+    $table->attributes['class'] = 'generaltable table-sm mb-3';
+    $table->head = [get_string('log_field', 'local_learningjourney'), get_string('log_value', 'local_learningjourney')];
+    foreach ($rows as $row) {
+        $table->data[] = new html_table_row($row);
+    }
+
+    $html = html_writer::tag('h3', get_string('logheading', 'local_learningjourney'));
+    $html .= html_writer::table($table);
+
+    if (!empty($diagnostics['notes'])) {
+        $items = [];
+        foreach ($diagnostics['notes'] as $note) {
+            $items[] = html_writer::tag('li', s($note));
+        }
+        $html .= html_writer::div(
+            html_writer::tag('h4', get_string('log_notes', 'local_learningjourney')) .
+            html_writer::tag('ul', implode('', $items), ['class' => 'mb-0']),
+            'alert alert-warning'
+        );
+    }
+
+    $html .= local_learningjourney_render_recipients_preview(
+        $diagnostics['recipients'],
+        $diagnostics['targettype']
+    );
+
+    return html_writer::div($html, 'local-learningjourney-log border rounded p-3 mb-4');
 }
 
 function local_learningjourney_extend_settings_navigation(settings_navigation $settingsnav, context $context) {

@@ -378,6 +378,8 @@ require_once(__DIR__ . '/classes/form/reminder_form.php');
 $reminderid = optional_param('reminderid', 0, PARAM_INT);
 $previewexistingid = optional_param('previewid', 0, PARAM_INT);
 $deleteid = optional_param('deleteid', 0, PARAM_INT);
+$logid = optional_param('logid', 0, PARAM_INT);
+$sendnowid = optional_param('sendnowid', 0, PARAM_INT);
 
 // Handle delete action (with sesskey protection).
 if ($deleteid && confirm_sesskey()) {
@@ -390,6 +392,23 @@ if ($deleteid && confirm_sesskey()) {
             get_string('deleted', 'moodle'),
             null,
             \core\output\notification::NOTIFY_SUCCESS
+        );
+    }
+}
+
+// Handle immediate send action.
+if ($sendnowid && confirm_sesskey()) {
+    $tosend = $DB->get_record('local_learningjourney', ['id' => $sendnowid, 'courseid' => $course->id], '*', IGNORE_MISSING);
+    if ($tosend) {
+        $task = new \local_learningjourney\task\send_reminders();
+        $sentcount = $task->send_now($tosend);
+        redirect(
+            new moodle_url('/local/learningjourney/course.php', ['id' => $course->id, 'logid' => $sendnowid]),
+            get_string('sendnow_done', 'local_learningjourney', $sentcount),
+            null,
+            $sentcount > 0
+                ? \core\output\notification::NOTIFY_SUCCESS
+                : \core\output\notification::NOTIFY_WARNING
         );
     }
 }
@@ -957,6 +976,14 @@ if ($previewpopup && ($previewdata || $previewexistingid)) {
 // Show existing reminders for this course.
 $reminders = $DB->get_records('local_learningjourney', ['courseid' => $course->id], 'timetosend ASC');
 
+if ($logid && !$previewpopup) {
+    $logreminder = $DB->get_record('local_learningjourney', ['id' => $logid, 'courseid' => $course->id], '*', IGNORE_MISSING);
+    if ($logreminder) {
+        $diagnostics = local_learningjourney_build_reminder_diagnostics($course, $context, $logreminder);
+        echo local_learningjourney_render_reminder_log($diagnostics);
+    }
+}
+
 if (!empty($reminders)) {
     $table = new html_table();
     $table->head = [
@@ -992,6 +1019,15 @@ if (!empty($reminders)) {
             'id' => $course->id,
             'reminderid' => $reminder->id,
         ]);
+        $logurl = new moodle_url('/local/learningjourney/course.php', [
+            'id' => $course->id,
+            'logid' => $reminder->id,
+        ]);
+        $sendnowurl = new moodle_url('/local/learningjourney/course.php', [
+            'id' => $course->id,
+            'sendnowid' => $reminder->id,
+            'sesskey' => sesskey(),
+        ]);
         $deleteurl = new moodle_url('/local/learningjourney/course.php', [
             'id' => $course->id,
             'deleteid' => $reminder->id,
@@ -1016,6 +1052,21 @@ if (!empty($reminders)) {
             null,
             ['class' => 'action-icon']
         );
+        $logicon = $OUTPUT->action_icon(
+            $logurl,
+            new pix_icon('i/report', get_string('log', 'local_learningjourney')),
+            null,
+            ['class' => 'action-icon']
+        );
+        $sendnowicon = $OUTPUT->action_icon(
+            $sendnowurl,
+            new pix_icon('t/email', get_string('sendnow', 'local_learningjourney')),
+            null,
+            [
+                'class' => 'action-icon',
+                'onclick' => 'return confirm(' . json_encode(get_string('sendnowconfirm', 'local_learningjourney')) . ');',
+            ]
+        );
         $deleteicon = $OUTPUT->action_icon(
             $deleteurl,
             new pix_icon('t/delete', get_string('delete', 'local_learningjourney')),
@@ -1023,7 +1074,10 @@ if (!empty($reminders)) {
             ['class' => 'action-icon']
         );
 
-        $actionshtml = html_writer::span($previewicon . ' ' . $editicon . ' ' . $deleteicon, 'actions');
+        $actionshtml = html_writer::span(
+            $previewicon . ' ' . $logicon . ' ' . $sendnowicon . ' ' . $editicon . ' ' . $deleteicon,
+            'actions'
+        );
 
         $subjectdisplay = !empty($reminder->subject) ? s($reminder->subject) : '-';
 
